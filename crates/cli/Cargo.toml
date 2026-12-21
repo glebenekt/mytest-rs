@@ -1,0 +1,12 @@
+[package]
+name = "mytest-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "mytest-cli"
+path = "src/main.rs"
+
+[dependencies]
+mytest-core = { path = "../core" }
+serde_json = "1"

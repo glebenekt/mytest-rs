@@ -1,0 +1,10 @@
+[package]
+name = "mytest-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flate2 = "1"
+encoding_rs = "0.8"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
