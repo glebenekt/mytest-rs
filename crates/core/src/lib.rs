@@ -6,7 +6,7 @@ use encoding_rs::WINDOWS_1251;
 use serde::Serialize;
 use thiserror::Error;
 
-const QUESTION_TYPES: [&str; 8] = [
+const QUESTION_TYPES: [&str; 9] = [
     "single_choice",
     "multiple_choice",
     "ordering",
@@ -15,6 +15,7 @@ const QUESTION_TYPES: [&str; 8] = [
     "numeric_input",
     "text_input",
     "hotspot",
+    "word_scramble",
 ];
 
 #[derive(Debug, Error)]
@@ -53,6 +54,8 @@ pub struct Pair {
     pub match_index: i32,
 }
 
+pub type HotspotRegions = Vec<Vec<[u32; 2]>>;
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NumericAnswer {
     pub value: f64,
@@ -88,6 +91,8 @@ pub struct Question {
     pub case_sensitive: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hotspot_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hotspot_regions: Option<HotspotRegions>,
     pub number: usize,
 }
 
@@ -354,6 +359,7 @@ fn clean_rtf_text(text: &str) -> String {
     strip_times_prefix(&cleaned).trim().to_string()
 }
 
+#[derive(Clone, Copy)]
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -473,7 +479,7 @@ fn parse_question(reader: &mut Reader, topics: &HashMap<u32, String>, number: us
         .copied()
         .unwrap_or("unknown")
         .to_string();
-    let kind = if (1..=8).contains(&type_id) {
+    let kind = if (1..=QUESTION_TYPES.len() as u8).contains(&type_id) {
         kind
     } else {
         format!("unknown_{type_id}")
@@ -499,6 +505,7 @@ fn parse_question(reader: &mut Reader, topics: &HashMap<u32, String>, number: us
         text_answer: None,
         case_sensitive: None,
         hotspot_hex: None,
+        hotspot_regions: None,
         number,
     };
 
@@ -725,10 +732,176 @@ fn extract_topics_v10(header: &[u8], start: usize) -> HashMap<u32, String> {
         .collect()
 }
 
+fn u32_at(data: &[u8], pos: usize) -> Option<u32> {
+    let end = pos.checked_add(4)?;
+    let bytes: [u8; 4] = data.get(pos..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+/// Проверяет, что в позиции начинается правдоподобная запись вопроса 10.x.
+/// Используется автодетектором для выбора варианта layout по границе следующего вопроса.
+fn looks_like_question_start(data: &[u8], pos: usize) -> bool {
+    fn check(data: &[u8], pos: usize) -> Option<bool> {
+        let type_id = *data.get(pos)?;
+        if type_id == 0 || type_id > 32 {
+            return Some(false);
+        }
+        let points = u32_at(data, pos + 1)?;
+        if points > 1_000_000 {
+            return Some(false);
+        }
+        let mut p = pos + 5;
+        let q_len = u32_at(data, p)? as usize;
+        if !(1..=5_000_000).contains(&q_len) {
+            return Some(false);
+        }
+        p += 4;
+        let q_end = p.checked_add(q_len.checked_mul(2)?)?;
+        if q_end > data.len() {
+            return Some(false);
+        }
+        let first = u16::from_le_bytes([data[p], data[p + 1]]);
+        if first != 0x007B && !char::from_u32(first as u32).is_some_and(|c| c.is_alphanumeric()) {
+            return Some(false);
+        }
+        p = q_end;
+        let h_len = u32_at(data, p)? as usize;
+        if h_len > 5_000_000 {
+            return Some(false);
+        }
+        p = p
+            .checked_add(4)?
+            .checked_add(h_len.checked_mul(2)?)?;
+        if p > data.len() {
+            return Some(false);
+        }
+        p = p.checked_add(12)?;
+        if p > data.len() {
+            return Some(false);
+        }
+        let image_len = u32_at(data, p)? as usize;
+        if image_len > 1_000 {
+            return Some(false);
+        }
+        p = p
+            .checked_add(4)?
+            .checked_add(image_len.checked_mul(2)?)?;
+        p = p.checked_add(33)?; // 8 x u32 + флаг перед данными вопроса
+        Some(p <= data.len())
+    }
+    check(data, pos).unwrap_or(false)
+}
+
+/// Проверяет, что после последнего вопроса начинается таблица вложений (или конец файла).
+fn looks_like_trailer(data: &[u8], pos: usize) -> bool {
+    if pos == data.len() {
+        return true;
+    }
+    if pos > data.len() || data.len() - pos < 4 {
+        return false;
+    }
+    let Some(count) = u32_at(data, pos) else {
+        return false;
+    };
+    let count = count as usize;
+    if count > 1_000 {
+        return false;
+    }
+    if count == 0 {
+        return true;
+    }
+    let Some(slen) = u32_at(data, pos + 4) else {
+        return false;
+    };
+    let slen = slen as usize;
+    if !(1..=1_000).contains(&slen) {
+        return false;
+    }
+    let start = pos + 8;
+    let Some(end) = start.checked_add(slen.saturating_mul(2)) else {
+        return false;
+    };
+    if end > data.len() {
+        return false;
+    }
+    let first = u16::from_le_bytes([data[start], data[start + 1]]);
+    char::from_u32(first as u32)
+        .is_some_and(|c| c.is_alphanumeric() || c == '{' || c == '/' || c == '\\')
+}
+
+fn find_next_question_start(data: &[u8], from: usize) -> Option<usize> {
+    if from >= data.len() {
+        return None;
+    }
+    (from..data.len()).find(|&pos| looks_like_question_start(data, pos))
+}
+
+fn parse_type7_variant<'a>(
+    start: Reader<'a>,
+    legacy_extra: bool,
+) -> Result<(Reader<'a>, String, bool), ParseError> {
+    let mut reader = start;
+    let answer = clean_rtf_text(&reader.read_utf16_str()?);
+    let case_sensitive = reader.read_u8()? != 0;
+    if legacy_extra {
+        let _ = reader.read_u8()?;
+    }
+    let _tail_u32 = reader.read_u32()?;
+    let _tail_u8 = reader.read_u8()?;
+    Ok((reader, answer, case_sensitive))
+}
+
+#[derive(Clone)]
+enum HotspotPayload {
+    Legacy(HotspotRegions),
+    Fixed(String),
+}
+
+fn parse_type8_legacy<'a>(
+    start: Reader<'a>,
+) -> Result<(Reader<'a>, HotspotRegions), ParseError> {
+    let mut reader = start;
+    let region_count = reader.read_u32()? as usize;
+    if !(1..=100).contains(&region_count) {
+        return Err(ParseError::BadLength(region_count as u32));
+    }
+    let mut regions = Vec::with_capacity(region_count);
+    for _ in 0..region_count {
+        let point_count = reader.read_u32()? as usize;
+        if !(1..=1_000).contains(&point_count) {
+            return Err(ParseError::BadLength(point_count as u32));
+        }
+        let mut points = Vec::with_capacity(point_count);
+        for _ in 0..point_count {
+            let x = reader.read_u32()?;
+            let y = reader.read_u32()?;
+            points.push([x, y]);
+        }
+        regions.push(points);
+    }
+    let _tail_u32 = reader.read_u32()?;
+    let _tail_u8 = reader.read_u8()?;
+    Ok((reader, regions))
+}
+
+fn parse_type8_fixed<'a>(start: Reader<'a>) -> Result<(Reader<'a>, String), ParseError> {
+    let mut reader = start;
+    let hotspot = reader.read_bytes(16)?;
+    let mut hex = String::with_capacity(32);
+    for b in hotspot {
+        let _ = write!(hex, "{b:02x}");
+    }
+    let _tail_u32 = reader.read_u32()?;
+    let _tail_u8 = reader.read_u8()?;
+    Ok((reader, hex))
+}
+
 fn parse_question_v10(
     reader: &mut Reader,
     topics: &HashMap<u32, String>,
     number: usize,
+    is_last: bool,
+    prefer_legacy_layout: bool,
 ) -> Result<Question, ParseError> {
     let type_id = reader.read_u8()?;
     let points = reader.read_u32()?;
@@ -754,7 +927,7 @@ fn parse_question_v10(
         .copied()
         .unwrap_or("unknown")
         .to_string();
-    let kind = if (1..=8).contains(&type_id) {
+    let kind = if (1..=QUESTION_TYPES.len() as u8).contains(&type_id) {
         kind
     } else {
         format!("unknown_{type_id}")
@@ -784,6 +957,7 @@ fn parse_question_v10(
         text_answer: None,
         case_sensitive: None,
         hotspot_hex: None,
+        hotspot_regions: None,
         number,
     };
 
@@ -875,17 +1049,101 @@ fn parse_question_v10(
             flag: flag6,
         });
     } else if type_id == 7 {
-        let ans_text = clean_rtf_text(&reader.read_utf16_str()?);
-        let case_sensitive = reader.read_u8()?;
-        q_obj.text_answer = Some(ans_text);
-        q_obj.case_sensitive = Some(case_sensitive != 0);
-    } else if type_id == 8 {
-        let hotspot = reader.read_bytes(16)?;
-        let mut hex = String::with_capacity(32);
-        for b in hotspot {
-            let _ = write!(hex, "{b:02x}");
+        // В 10.2.0.1 после ответа есть дополнительный байт; в более новых версиях его нет.
+        // Автодетектор пробует оба варианта и выбирает тот, что попадает в границу
+        // следующей записи (или в таблицу вложений для последнего вопроса).
+        let start = *reader;
+        let variants = if prefer_legacy_layout {
+            [true, false]
+        } else {
+            [false, true]
+        };
+        let mut chosen = None;
+        let mut fallback = None;
+        for legacy_extra in variants {
+            if let Ok((next_reader, answer, case_sensitive)) =
+                parse_type7_variant(start, legacy_extra)
+            {
+                if fallback.is_none() {
+                    fallback = Some((next_reader, answer.clone(), case_sensitive));
+                }
+                let boundary_ok = if is_last {
+                    looks_like_trailer(start.data, next_reader.pos)
+                } else {
+                    looks_like_question_start(start.data, next_reader.pos)
+                };
+                if boundary_ok {
+                    chosen = Some((next_reader, answer, case_sensitive));
+                    break;
+                }
+            }
         }
-        q_obj.hotspot_hex = Some(hex);
+        let selected = if is_last { chosen.or(fallback) } else { chosen };
+        let Some((next_reader, answer, case_sensitive)) = selected else {
+            return Err(ParseError::Eof);
+        };
+        *reader = next_reader;
+        q_obj.text_answer = Some(answer);
+        q_obj.case_sensitive = Some(case_sensitive);
+        return Ok(q_obj);
+    } else if type_id == 8 {
+        // 10.2.0.1 хранит список областей с точками полигонов;
+        // более новые версии — фиксированные 16 байт. Выбираем по границе записи.
+        let start = *reader;
+        let variants = if prefer_legacy_layout {
+            [true, false]
+        } else {
+            [false, true]
+        };
+        let mut chosen = None;
+        let mut fallback = None;
+        for legacy in variants {
+            let parsed = if legacy {
+                parse_type8_legacy(start).map(|(r, regions)| (r, HotspotPayload::Legacy(regions)))
+            } else {
+                parse_type8_fixed(start).map(|(r, hex)| (r, HotspotPayload::Fixed(hex)))
+            };
+            if let Ok((next_reader, payload)) = parsed {
+                if fallback.is_none() {
+                    fallback = Some((next_reader, payload.clone()));
+                }
+                let boundary_ok = if is_last {
+                    looks_like_trailer(start.data, next_reader.pos)
+                } else {
+                    looks_like_question_start(start.data, next_reader.pos)
+                };
+                if boundary_ok {
+                    chosen = Some((next_reader, payload));
+                    break;
+                }
+            }
+        }
+        let selected = if is_last { chosen.or(fallback) } else { chosen };
+        let Some((next_reader, payload)) = selected else {
+            return Err(ParseError::Eof);
+        };
+        *reader = next_reader;
+        match payload {
+            HotspotPayload::Legacy(regions) => q_obj.hotspot_regions = Some(regions),
+            HotspotPayload::Fixed(hex) => q_obj.hotspot_hex = Some(hex),
+        }
+        return Ok(q_obj);
+    } else if type_id == 9 {
+        // Перестановка букв: в payload лежит правильное слово UTF-16.
+        let answer = clean_rtf_text(&reader.read_utf16_str()?);
+        q_obj.text_answer = Some(answer);
+    } else {
+        // Неизвестный тип: сохраняем текст вопроса и переходим к следующей
+        // правдоподобной записи, чтобы файл всё равно можно было открыть.
+        if is_last {
+            reader.pos = reader.data.len();
+            return Ok(q_obj);
+        }
+        let Some(next_pos) = find_next_question_start(reader.data, reader.pos) else {
+            return Err(ParseError::Eof);
+        };
+        reader.pos = next_pos;
+        return Ok(q_obj);
     }
 
     let _tail_u32 = reader.read_u32()?;
@@ -907,11 +1165,13 @@ fn parse_unpacked_v10(unpacked: &[u8], version: String) -> Result<TestResult, Pa
         return Err(ParseError::NoQuestions);
     }
     let topics = extract_topics_v10(unpacked, guid_end);
+    let prefer_legacy_layout = version == "10.2.0.1";
 
     let mut reader = Reader::new(unpacked, first_question_rtf - 9);
     let mut questions = Vec::with_capacity(questions_count);
     for i in 0..questions_count {
-        let q = parse_question_v10(&mut reader, &topics, i + 1)?;
+        let is_last = i + 1 == questions_count;
+        let q = parse_question_v10(&mut reader, &topics, i + 1, is_last, prefer_legacy_layout)?;
         questions.push(q);
     }
 
@@ -1254,5 +1514,109 @@ mod tests {
         assert_eq!(opts.len(), 2);
         assert_eq!(opts[0].text, "верно");
         assert_eq!(opts[0].is_correct, Some(true));
+    }
+
+    #[test]
+    fn autodetects_v10_legacy_question_layouts() {
+        fn push_u16(out: &mut Vec<u8>, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            out.extend_from_slice(&(units.len() as u32).to_le_bytes());
+            for u in units {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        fn push_rtf(out: &mut Vec<u8>, text: &str) {
+            push_u16(out, &format!(r"{{\rtf1\ansi {text}}}"));
+        }
+        fn push_common(out: &mut Vec<u8>, type_id: u8, question: &str) {
+            out.push(type_id);
+            out.extend_from_slice(&5u32.to_le_bytes());
+            push_rtf(out, question);
+            push_u16(out, ""); // подсказка
+            for _ in 0..3 {
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            push_u16(out, ""); // имя картинки
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            for _ in 0..6 {
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            out.push(1); // флаг перед payload
+        }
+        fn push_tail(out: &mut Vec<u8>) {
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.push(0);
+        }
+
+        let mut buf = Vec::new();
+        push_u16(&mut buf, "Старый тест");
+        buf.push(1);
+        buf.extend_from_slice(&[0u8; 16]);
+        push_u16(&mut buf, "{0DD01807-5742-4B5A-8B02-67C1FF5EC765}");
+        buf.extend_from_slice(&1u32.to_le_bytes()); // количество тем
+        buf.extend_from_slice(&0u32.to_le_bytes()); // id темы
+        push_u16(&mut buf, "Общий список заданий");
+        push_u16(&mut buf, "Основная тема");
+        buf.extend_from_slice(&20u32.to_le_bytes());
+        buf.push(1);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // настройки
+        buf.extend_from_slice(&5u32.to_le_bytes()); // количество вопросов
+
+        // Q1: текстовый вопрос старого формата (лишний байт после case-флага).
+        push_common(&mut buf, 7, "Текстовый вопрос");
+        push_u16(&mut buf, "сентябрь");
+        buf.push(0); // case sensitive
+        buf.push(0); // legacy extra byte
+        push_tail(&mut buf);
+
+        // Q2: hotspot старого формата — область из четырёх точек.
+        push_common(&mut buf, 8, "Область на картинке");
+        buf.extend_from_slice(&1u32.to_le_bytes()); // количество областей
+        buf.extend_from_slice(&4u32.to_le_bytes()); // количество точек
+        for (x, y) in [(139u32, 93u32), (274, 93), (274, 182), (139, 182)] {
+            buf.extend_from_slice(&x.to_le_bytes());
+            buf.extend_from_slice(&y.to_le_bytes());
+        }
+        push_tail(&mut buf);
+
+        // Q3: перестановка букв.
+        push_common(&mut buf, 9, "Перестановка букв");
+        push_u16(&mut buf, "СЕНТЯБРЬ");
+        push_tail(&mut buf);
+
+        // Q4: неизвестный тип — должен пропуститься до следующего вопроса.
+        push_common(&mut buf, 15, "Неизвестный тип");
+        buf.extend_from_slice(&[0xAA; 12]);
+        push_tail(&mut buf);
+
+        // Q5: обычный вопрос, чтобы проверить, что Q4 не сломал разбор.
+        push_common(&mut buf, 1, "Обычный вопрос");
+        buf.extend_from_slice(&2i32.to_le_bytes());
+        push_rtf(&mut buf, "да");
+        push_rtf(&mut buf, "нет");
+        buf.extend_from_slice(&2i32.to_le_bytes());
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        push_tail(&mut buf);
+        buf.extend_from_slice(&[0u8; 4]); // хвост файла
+
+        // Версия намеренно не 10.2.0.1: layout должен определиться по границам записей.
+        let res = parse_unpacked_v10(&buf, "10.2.0.99".to_string()).unwrap();
+        assert_eq!(res.questions_count, 5);
+        assert_eq!(res.questions[0].kind, "text_input");
+        assert_eq!(res.questions[0].text_answer.as_deref(), Some("сентябрь"));
+        assert_eq!(res.questions[0].case_sensitive, Some(false));
+        assert_eq!(res.questions[1].kind, "hotspot");
+        assert_eq!(
+            res.questions[1].hotspot_regions.as_deref(),
+            Some(&[[[139, 93], [274, 93], [274, 182], [139, 182]]].map(|points| points.to_vec())[..])
+        );
+        assert_eq!(res.questions[2].kind, "word_scramble");
+        assert_eq!(res.questions[2].text_answer.as_deref(), Some("СЕНТЯБРЬ"));
+        assert_eq!(res.questions[3].kind, "unknown_15");
+        assert_eq!(res.questions[3].question, "Неизвестный тип");
+        assert_eq!(res.questions[4].kind, "single_choice");
+        assert_eq!(res.questions[4].options.as_ref().unwrap().len(), 2);
     }
 }

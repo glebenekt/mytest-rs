@@ -74,11 +74,12 @@ fn type_label(kind: &str) -> &'static str {
         "numeric_input" => "Число",
         "text_input" => "Текст",
         "hotspot" => "Область",
+        "word_scramble" => "Перестановка букв",
         _ => "Неизвестный тип",
     }
 }
 
-const TYPE_FILTERS: [(&str, &str); 9] = [
+const TYPE_FILTERS: [(&str, &str); 10] = [
     ("all", "Все типы"),
     ("single_choice", "Один ответ"),
     ("multiple_choice", "Несколько ответов"),
@@ -88,6 +89,7 @@ const TYPE_FILTERS: [(&str, &str); 9] = [
     ("numeric_input", "Число"),
     ("text_input", "Текст"),
     ("hotspot", "Область"),
+    ("word_scramble", "Перестановка букв"),
 ];
 
 fn question_matches(q: &Question, query: &str) -> bool {
@@ -456,9 +458,11 @@ fn QuestionCard(question: Question, show_answers: bool) -> impl IntoView {
                 .into_any(),
             }
         }
-        7 => view! {
+        7 | 9 => view! {
             <div>
-                <p class="answer-label">"Правильный ответ"</p>
+                <p class="answer-label">
+                    {if type_id == 9 { "Правильное слово" } else { "Правильный ответ" }}
+                </p>
                 {match (show_answers, text_answer) {
                     (true, Some(ans)) => view! { <div class="answer-box">{ans}</div> }.into_any(),
                     _ => view! { <p class="answer-hidden">"Скрыт"</p> }.into_any(),
@@ -467,14 +471,30 @@ fn QuestionCard(question: Question, show_answers: bool) -> impl IntoView {
         }
         .into_any(),
         8 => {
-            let hex = question.hotspot_hex.clone();
+            let hotspot_text = if let Some(regions) = question.hotspot_regions.clone() {
+                regions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, points)| {
+                        let coords = points
+                            .iter()
+                            .map(|p| format!("({}, {})", p[0], p[1]))
+                            .collect::<Vec<_>>()
+                            .join(" → ");
+                        format!("Область {}: {}", i + 1, coords)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            } else {
+                question.hotspot_hex.clone().unwrap_or_default()
+            };
             view! {
                 <div>
                     <p class="answer-label">"Область ответа"</p>
                     {if show_answers {
                         view! {
                             <div class="answer-box">
-                                <code>{hex.unwrap_or_default()}</code>
+                                <code>{hotspot_text}</code>
                             </div>
                         }
                         .into_any()
