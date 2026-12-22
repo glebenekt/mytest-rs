@@ -1019,7 +1019,7 @@ fn parse_unpacked_v3(unpacked: &[u8], version: String) -> Result<TestResult, Par
     }
 
     Ok(TestResult {
-        format: "MyTestX",
+        format: "MyTest",
         version,
         questions_count,
         questions,
@@ -1190,6 +1190,8 @@ mod tests {
         data.extend_from_slice(&[0; 10]); // Empty answer, case flag, record tail.
 
         let result = parse_unpacked_v3(&data, "3.0.4.1".into()).unwrap();
+        assert_eq!(result.format, "MyTest");
+        assert_eq!(result.version, "3.0.4.1");
         assert_eq!(result.questions[0].topic_id, 2);
         assert_eq!(result.questions[0].topic, "Second topic");
     }
@@ -1276,6 +1278,7 @@ mod tests {
         buf.extend_from_slice(&0u32.to_le_bytes()); // ресурсы
 
         let res = parse_unpacked_v10(&buf, "10.2.0.3".to_string()).unwrap();
+        assert_eq!(res.format, "MyTestX");
         assert_eq!(res.version, "10.2.0.3");
         assert_eq!(res.questions_count, 1);
         let q = &res.questions[0];

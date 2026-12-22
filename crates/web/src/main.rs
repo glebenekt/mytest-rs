@@ -216,7 +216,7 @@ fn App() -> impl IntoView {
                     .into_any()
                 }
                 Some(Ok(result)) => {
-                    let version = result.version.clone();
+                    let format_version = format!("{} {}", result.format, result.version);
                     let total = result.questions.len();
                     let result_for_dl = result.clone();
                     let result_for_types = result.clone();
@@ -239,8 +239,7 @@ fn App() -> impl IntoView {
                     view! {
                         <div class="result">
                             <div class="meta">
-                                <span class="chip">"Формат: MyTestX"</span>
-                                <span class="chip">"Версия: " {version}</span>
+                                <span class="chip">{format_version}</span>
                                 <span class="chip">"Вопросов: " {total}</span>
                             </div>
 
