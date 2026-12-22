@@ -485,8 +485,8 @@ fn parse_question(reader: &mut Reader, topics: &HashMap<u32, String>, number: us
     let has_picture = contains_pict(&raw_question);
     let question = clean_rtf(&raw_question);
     let hint_text = clean_rtf(&reader.read_str()?);
-    let image_idx = reader.read_u32()?;
     let points = reader.read_u32()?;
+    let _time_limit = reader.read_u32()?;
     let _extra_str = clean_rtf(&reader.read_str()?);
     let topic_id = reader.read_u32()?;
     let _meta_str = clean_rtf(&reader.read_str()?);
@@ -515,7 +515,7 @@ fn parse_question(reader: &mut Reader, topics: &HashMap<u32, String>, number: us
         points,
         question,
         hint: if hint_text.is_empty() { None } else { Some(hint_text) },
-        image_index: if image_idx != 0 { Some(image_idx) } else { None },
+        image_index: None,
         has_picture,
         options: None,
         pairs: None,
@@ -1152,6 +1152,30 @@ mod tests {
         let data = 50_000_001u32.to_le_bytes();
         let mut r = Reader::new(&data, 0);
         assert!(matches!(r.read_str(), Err(ParseError::BadLength(_))));
+    }
+
+    #[test]
+    fn parses_v3_points_separately_from_time_limit() {
+        let mut data = vec![7]; // Text input.
+        let question = b"{\\rtf1 Question}";
+        data.extend_from_slice(&(question.len() as u32).to_le_bytes());
+        data.extend_from_slice(question);
+        data.extend_from_slice(&0u32.to_le_bytes()); // Hint.
+        data.extend_from_slice(&3u32.to_le_bytes()); // Points.
+        data.extend_from_slice(&60u32.to_le_bytes()); // Time limit.
+        data.extend_from_slice(&[0; 16]); // Extra string, topic, metadata, flags.
+        data.extend_from_slice(&3u32.to_le_bytes());
+        data.extend_from_slice(b"yes");
+        data.push(0); // Case-sensitive flag.
+        data.extend_from_slice(&[0; 5]); // Record tail.
+
+        let mut reader = Reader::new(&data, 0);
+        let parsed = parse_question(&mut reader, &HashMap::new(), 1).unwrap();
+        assert_eq!(parsed.points, 3);
+        assert_eq!(parsed.image_index, None);
+        assert!(!parsed.has_picture);
+        assert_eq!(parsed.text_answer.as_deref(), Some("yes"));
+        assert_eq!(reader.pos, data.len());
     }
 
     fn push_u16(out: &mut Vec<u8>, s: &str) {
