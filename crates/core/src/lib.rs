@@ -769,7 +769,7 @@ fn parse_question_v10(
 
     let photo = reader.read_utf16_str()?;
     let _media = reader.read_utf16_str()?;
-    let _difficulty = reader.read_u32()?;
+    let points = reader.read_u32()?;
     let _time_limit = reader.read_u32()?;
     let _prologue = reader.read_utf16_str()?;
     let raw_prompt = reader.read_utf16_str()?;
@@ -802,7 +802,7 @@ fn parse_question_v10(
         kind,
         topic_id,
         topic,
-        points: 0,
+        points,
         question,
         hint: if hint_text.is_empty() {
             None
@@ -1242,7 +1242,7 @@ mod tests {
         }
         push_u16(out, photo);
         push_u16(out, ""); // media
-        out.extend_from_slice(&1u32.to_le_bytes()); // difficulty
+        out.extend_from_slice(&3u32.to_le_bytes()); // difficulty
         out.extend_from_slice(&0u32.to_le_bytes()); // timeLimit
         push_u16(out, ""); // prologue
         match prompt {
@@ -1284,7 +1284,7 @@ mod tests {
         let q = &res.questions[0];
         assert_eq!(q.type_id, 1);
         assert_eq!(q.kind, "single_choice");
-        assert_eq!(q.points, 0);
+        assert_eq!(q.points, 3);
         assert_eq!(q.question, "Привет");
         assert_eq!(q.hint.as_deref(), Some("Подсказка"));
         assert_eq!(q.topic_id, 1);
