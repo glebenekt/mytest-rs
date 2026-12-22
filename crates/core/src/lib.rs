@@ -443,40 +443,23 @@ fn decode_utf16le(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn extract_topics(header: &[u8]) -> HashMap<u32, String> {
-    let mut strings: Vec<String> = Vec::new();
-    let mut guid_end: Option<usize> = None;
-    let mut pos = 0usize;
-    while pos + 4 <= header.len() {
-        let slen = u32::from_le_bytes(header[pos..pos + 4].try_into().unwrap()) as usize;
-        if (2..=500).contains(&slen) && pos + 4 + slen <= header.len() {
-            let chunk = &header[pos + 4..pos + 4 + slen];
-            if chunk.iter().all(|&b| b >= 32) {
-                let decoded = decode_cp1251(chunk);
-                let s = decoded.trim();
-                if !s.is_empty() {
-                    if is_guid(s) {
-                        guid_end = Some(pos + 4 + slen);
-                    } else if !s.starts_with('{') && guid_end.is_some_and(|g| pos >= g) {
-                        strings.push(s.to_string());
-                    }
-                }
-                pos += 4 + slen;
-                continue;
-            }
-        }
-        pos += 1;
+fn extract_v3_topics(header: &[u8]) -> Option<HashMap<u32, String>> {
+    let guid_offset = header.windows(4 + 38).position(|bytes| {
+        bytes[..4] == 38u32.to_le_bytes() && is_guid(&decode_cp1251(&bytes[4..]))
+    })?;
+    let mut reader = Reader::new(header, guid_offset + 4 + 38);
+    let count = reader.read_u32().ok()? as usize;
+    let mut topics = HashMap::new();
+    // FUN_004dcdd4 reads each topic as ID, name, description, question count and a flag.
+    for _ in 0..count {
+        let id = reader.read_u32().ok()?;
+        let name = reader.read_str().ok()?;
+        let _description = reader.read_str().ok()?;
+        let _questions_to_select = reader.read_u32().ok()?;
+        let _select_questions = reader.read_u8().ok()?;
+        topics.insert(id, decode_cp1251(&name).trim().to_owned());
     }
-    // До GUID в заголовке лежит имя генератора (например, 11AStoSer) — его не берём.
-    if guid_end.is_none() && !strings.is_empty() {
-        strings.remove(0);
-    }
-    // В MyTestX после GUID идут названия тем; topic_id=0 — «без темы».
-    strings
-        .into_iter()
-        .enumerate()
-        .map(|(idx, name)| (idx as u32, name))
-        .collect()
+    Some(topics)
 }
 
 fn parse_question(reader: &mut Reader, topics: &HashMap<u32, String>, number: usize) -> Result<Question, ParseError> {
@@ -488,9 +471,9 @@ fn parse_question(reader: &mut Reader, topics: &HashMap<u32, String>, number: us
     let points = reader.read_u32()?;
     let _time_limit = reader.read_u32()?;
     let _extra_str = clean_rtf(&reader.read_str()?);
-    let topic_id = reader.read_u32()?;
+    let _extra_value = reader.read_u32()?;
     let _meta_str = clean_rtf(&reader.read_str()?);
-    let _flags = reader.read_u32()?;
+    let topic_id = reader.read_u32()?;
 
     let kind = QUESTION_TYPES
         .get(type_id.saturating_sub(1) as usize)
@@ -1026,7 +1009,7 @@ fn parse_unpacked_v3(unpacked: &[u8], version: String) -> Result<TestResult, Par
     let q_count_offset = first_rtf - 9;
     let questions_count =
         u32::from_le_bytes(unpacked[q_count_offset..q_count_offset + 4].try_into().unwrap()) as usize;
-    let topics = extract_topics(&unpacked[..q_count_offset]);
+    let topics = extract_v3_topics(&unpacked[..q_count_offset]).unwrap_or_default();
 
     let mut reader = Reader::new(unpacked, q_count_offset + 4);
     let mut questions = Vec::with_capacity(questions_count);
@@ -1176,6 +1159,39 @@ mod tests {
         assert!(!parsed.has_picture);
         assert_eq!(parsed.text_answer.as_deref(), Some("yes"));
         assert_eq!(reader.pos, data.len());
+    }
+
+    #[test]
+    fn resolves_v3_topic_by_stored_id() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&38u32.to_le_bytes());
+        data.extend_from_slice(b"{0DD01807-5742-4B5A-8B02-67C1FF5EC765}");
+        data.extend_from_slice(&2u32.to_le_bytes());
+        for (id, name, description) in [
+            (7u32, "First topic", "First description"),
+            (2, "Second topic", "Second description"),
+        ] {
+            data.extend_from_slice(&id.to_le_bytes());
+            for value in [name, description] {
+                data.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                data.extend_from_slice(value.as_bytes());
+            }
+            data.extend_from_slice(&0u32.to_le_bytes());
+            data.push(0);
+        }
+        data.extend_from_slice(&[0; 18]); // Remaining header fields.
+        data.extend_from_slice(&1u32.to_le_bytes()); // Question count.
+        data.push(7); // Text input.
+        let question = b"{\\rtf1 Question}";
+        data.extend_from_slice(&(question.len() as u32).to_le_bytes());
+        data.extend_from_slice(question);
+        data.extend_from_slice(&[0; 24]); // Fields before the topic ID.
+        data.extend_from_slice(&2u32.to_le_bytes()); // Topic ID.
+        data.extend_from_slice(&[0; 10]); // Empty answer, case flag, record tail.
+
+        let result = parse_unpacked_v3(&data, "3.0.4.1".into()).unwrap();
+        assert_eq!(result.questions[0].topic_id, 2);
+        assert_eq!(result.questions[0].topic, "Second topic");
     }
 
     fn push_u16(out: &mut Vec<u8>, s: &str) {
