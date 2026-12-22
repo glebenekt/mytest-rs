@@ -33,3 +33,8 @@ trunk build --release                      # готовый dist/ для хос�
 ```bash
 cargo test -p mytest-core
 ```
+
+## Лицензия
+
+Проект распространяется под лицензией [Apache License 2.0](LICENSE).
+Иконки Material Icons распространяются под Apache 2.0, подробности в [NOTICE](NOTICE).

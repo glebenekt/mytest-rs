@@ -733,16 +733,20 @@ fn parse_question_v10(
     let type_id = reader.read_u8()?;
     let points = reader.read_u32()?;
     let raw_question = reader.read_utf16_str()?;
-    let has_picture = raw_question.contains("\\pict");
     let question = clean_rtf_text(&raw_question);
     let hint_text = clean_rtf_text(&reader.read_utf16_str()?);
-    // 10.x хранит после текста вопроса 12 служебных u32 (в 3.x их было меньше).
-    let mut meta = Vec::with_capacity(12);
-    for _ in 0..12 {
-        meta.push(reader.read_u32()?);
+    // 10.x: 3 служебных u32, имя прикреплённой картинки (UTF-16), затем 8 u32.
+    for _ in 0..3 {
+        let _ = reader.read_u32()?;
     }
-    // В 10.x последний служебный u32 — идентификатор темы (0-based, как id в заголовке).
-    let topic_id = meta[11];
+    let image_file = reader.read_utf16_str()?;
+    let mut meta = [0u32; 8];
+    for value in &mut meta {
+        *value = reader.read_u32()?;
+    }
+    let has_picture = raw_question.contains("\\pict") || !image_file.is_empty();
+    // Последнее служебное u32 — идентификатор темы (0-based, как id в заголовке).
+    let topic_id = meta[7];
     let _pre_options_flag = reader.read_u8()?;
 
     let kind = QUESTION_TYPES
@@ -1083,11 +1087,13 @@ mod tests {
         buf.push(1);
         buf.extend_from_slice(&5u32.to_le_bytes());
         push_rtf(&mut buf, r"\'cf\'f0\'e8\'e2\'e5\'f2");
-        // Подсказка (пустая) + 12 служебных u32, тема = 1 (1-based).
+        // Подсказка (пустая), 3 служебных u32, пустое имя картинки, 8 u32.
         push_u16(&mut buf, "");
-        for _ in 0..5 {
+        for _ in 0..3 {
             buf.extend_from_slice(&0u32.to_le_bytes());
         }
+        push_u16(&mut buf, "");
+        buf.extend_from_slice(&0u32.to_le_bytes());
         buf.extend_from_slice(&1u32.to_le_bytes());
         for _ in 0..6 {
             buf.extend_from_slice(&0u32.to_le_bytes());
@@ -1152,10 +1158,14 @@ mod tests {
         buf.extend_from_slice(&5u32.to_le_bytes());
         push_u16(&mut buf, r"{\rtf1\ansi Число}");
         push_u16(&mut buf, ""); // подсказка
-        for _ in 0..11 {
+        for _ in 0..3 {
             buf.extend_from_slice(&0u32.to_le_bytes());
         }
-        buf.extend_from_slice(&1u32.to_le_bytes()); // meta[11] — id темы
+        push_u16(&mut buf, ""); // имя картинки
+        for _ in 0..7 {
+            buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+        buf.extend_from_slice(&1u32.to_le_bytes()); // post[7] — id темы
         buf.push(1); // флаг перед данными вопроса
         buf.push(1); // тип 6: u8
         buf.extend_from_slice(&32.0f64.to_le_bytes());
@@ -1176,5 +1186,73 @@ mod tests {
         assert_eq!(num.value, 32.0);
         assert_eq!(num.tolerance, 32.0);
         assert_eq!(num.flag, 1);
+    }
+
+    #[test]
+    fn parses_v10_question_with_image_filename() {
+        fn push_u16(out: &mut Vec<u8>, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            out.extend_from_slice(&(units.len() as u32).to_le_bytes());
+            for u in units {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        fn push_rtf(out: &mut Vec<u8>, text: &str) {
+            push_u16(out, &format!(r"{{\rtf1\ansi {text}}}"));
+        }
+        fn push_topic(out: &mut Vec<u8>, id: u32, name: &str) {
+            out.extend_from_slice(&id.to_le_bytes());
+            push_u16(out, name);
+            push_u16(out, "");
+            out.extend_from_slice(&20u32.to_le_bytes());
+            out.push(1);
+        }
+
+        let mut buf = Vec::new();
+        push_u16(&mut buf, "Тест");
+        buf.push(1);
+        buf.extend_from_slice(&[0u8; 16]);
+        push_u16(&mut buf, "{0DD01807-5742-4B5A-8B02-67C1FF5EC765}");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        push_topic(&mut buf, 0, "Общий список заданий");
+        push_topic(&mut buf, 1, "Тема с картинкой");
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes()); // количество вопросов
+
+        buf.push(1);
+        buf.extend_from_slice(&5u32.to_le_bytes());
+        push_rtf(&mut buf, "Вопрос с картинкой");
+        push_u16(&mut buf, ""); // подсказка
+        for _ in 0..3 {
+            buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+        push_u16(&mut buf, "{495973C7-4673-4C93-8499-929753ABF3A0}.jpg");
+        let mut post = [0u32; 8];
+        post[1] = 1;
+        post[7] = 1; // id темы
+        for value in post {
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        buf.push(1); // флаг перед вариантами
+        buf.extend_from_slice(&2i32.to_le_bytes());
+        push_rtf(&mut buf, "верно");
+        push_rtf(&mut buf, "неверно");
+        buf.extend_from_slice(&2i32.to_le_bytes());
+        buf.extend_from_slice(&1i32.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 5]);
+        buf.extend_from_slice(&[0u8; 4]);
+
+        let res = parse_unpacked_v10(&buf, "10.2.0.2".to_string()).unwrap();
+        assert_eq!(res.questions_count, 1);
+        let q = &res.questions[0];
+        assert_eq!(q.question, "Вопрос с картинкой");
+        assert!(q.has_picture);
+        assert_eq!(q.topic_id, 1);
+        assert_eq!(q.topic, "Тема с картинкой");
+        let opts = q.options.as_ref().unwrap();
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0].text, "верно");
+        assert_eq!(opts[0].is_correct, Some(true));
     }
 }
