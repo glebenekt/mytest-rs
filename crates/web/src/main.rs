@@ -331,6 +331,10 @@ fn QuestionCard(question: Question, show_answers: bool) -> impl IntoView {
     let q_text = question.question.clone();
     let hint = question.hint.clone().filter(|h| !h.is_empty());
     let text_answer = question.text_answer.clone();
+    let text_answers = question.text_answers.clone();
+    let numeric_ranges = question.numeric_ranges.clone();
+    let check_number_order = question.check_number_order;
+    let check_as_regexp = question.check_as_regexp;
 
     let body = match type_id {
         1 | 2 | 5 => {
@@ -438,8 +442,44 @@ fn QuestionCard(question: Question, show_answers: bool) -> impl IntoView {
         }
         6 => {
             let numeric = question.numeric_answer.clone();
-            match (show_answers, numeric) {
-                (true, Some(n)) => view! {
+            if !show_answers {
+                view! {
+                    <div>
+                        <p class="answer-label">"Ответ"</p>
+                        <p class="answer-hidden">"Скрыт"</p>
+                    </div>
+                }
+                .into_any()
+            } else if let Some(ranges) = numeric_ranges {
+                let items = ranges
+                    .into_iter()
+                    .map(|r| {
+                        let label = r.label.trim().to_string();
+                        let value = if (r.from - r.to).abs() < f64::EPSILON {
+                            fmt_num(r.from)
+                        } else {
+                            format!("от {} до {}", fmt_num(r.from), fmt_num(r.to))
+                        };
+                        view! {
+                            <div class="answer-box">
+                                {(!label.is_empty()).then(|| view! { <strong>{format!("{label} ")}</strong> })}
+                                {value}
+                            </div>
+                        }
+                    })
+                    .collect_view();
+                view! {
+                    <div>
+                        <p class="answer-label">"Правильный ответ"</p>
+                        <div class="options">{items}</div>
+                        {(!check_number_order.unwrap_or(true)).then(|| {
+                            view! { <p class="muted">"Порядок ответов не важен"</p> }
+                        })}
+                    </div>
+                }
+                .into_any()
+            } else if let Some(n) = numeric {
+                view! {
                     <div>
                         <p class="answer-label">"Правильный ответ"</p>
                         <div class="answer-box">
@@ -448,21 +488,50 @@ fn QuestionCard(question: Question, show_answers: bool) -> impl IntoView {
                         </div>
                     </div>
                 }
-                .into_any(),
-                _ => view! {
+                .into_any()
+            } else {
+                view! {
                     <div>
                         <p class="answer-label">"Ответ"</p>
-                        <p class="answer-hidden">"Скрыт"</p>
+                        <p class="answer-hidden">"Нет данных"</p>
                     </div>
                 }
-                .into_any(),
+                .into_any()
             }
         }
-        7 | 9 => view! {
+        7 => {
+            let answers = text_answers.unwrap_or_else(|| {
+                text_answer
+                    .map(|s| s.split('\n').map(str::to_string).collect())
+                    .unwrap_or_default()
+            });
+            let items = answers
+                .into_iter()
+                .map(|a| view! { <div class="answer-box">{a}</div> })
+                .collect_view();
+            view! {
+                <div>
+                    <p class="answer-label">"Правильный ответ"</p>
+                    {if show_answers {
+                        view! {
+                            <div class="options">
+                                {items}
+                                {(check_as_regexp == Some(true)).then(|| {
+                                    view! { <p class="muted">"Учитывается как регулярное выражение"</p> }
+                                })}
+                            </div>
+                        }
+                        .into_any()
+                    } else {
+                        view! { <p class="answer-hidden">"Скрыт"</p> }.into_any()
+                    }}
+                </div>
+            }
+            .into_any()
+        }
+        9 => view! {
             <div>
-                <p class="answer-label">
-                    {if type_id == 9 { "Правильное слово" } else { "Правильный ответ" }}
-                </p>
+                <p class="answer-label">"Правильное слово"</p>
                 {match (show_answers, text_answer) {
                     (true, Some(ans)) => view! { <div class="answer-box">{ans}</div> }.into_any(),
                     _ => view! { <p class="answer-hidden">"Скрыт"</p> }.into_any(),
@@ -517,6 +586,9 @@ fn QuestionCard(question: Question, show_answers: bool) -> impl IntoView {
             </span>
         }
     });
+    let points_badge = (points > 0).then(|| {
+        view! { <span class="pts">{format!("{points} б.")}</span> }
+    });
 
     view! {
         <article class="card">
@@ -524,7 +596,7 @@ fn QuestionCard(question: Question, show_answers: bool) -> impl IntoView {
                 <span class="num">{format!("#{number}")}</span>
                 <span class="badge">{type_name}</span>
                 {image_badge}
-                <span class="pts">{format!("{points} б.")}</span>
+                {points_badge}
             </div>
             <h3 class="qtext">{q_text}</h3>
             {hint.map(|h| view! { <p class="hint">{h}</p> })}
